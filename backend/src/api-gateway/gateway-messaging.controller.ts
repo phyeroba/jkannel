@@ -12,6 +12,8 @@ import {
 import { PermissionsGuard, RequirePermissions } from '../security/permissions.guard';
 import { KamexSqlboxRepository, parseMessagePriority } from '../engine/kamex-sqlbox.repository';
 import { DatabaseService } from '../database/database.service';
+import { KamexAdapter } from '../engine/kamex.adapter';
+import { BindState, isHealthy, toBindState } from '../monitoring-depth/engine-bind-state';
 import { MessageSendService } from '../messaging-depth/message-send.service';
 import { ApiKeyAuthGuard, GatewayRequest } from './api-key-auth.guard';
 import { GatewayAuditInterceptor } from './gateway-audit.interceptor';
@@ -82,6 +84,7 @@ export class GatewayMessagingController {
     private readonly send: MessageSendService,
     private readonly sqlbox: KamexSqlboxRepository,
     private readonly database: DatabaseService,
+    private readonly engine: KamexAdapter,
   ) {}
 
   private tenantId(request: GatewayRequest): string {
@@ -261,5 +264,67 @@ export class GatewayMessagingController {
         offset,
       };
     });
+  }
+
+  /**
+   * Bind health of the key's own SMSCs (2026-11-14, for CPaaS's daily digest:
+   * "is the carrier connection up?").
+   *
+   * Read-only and TENANT-scoped (not customer-scoped): the SMSCs the key's
+   * tenant has in service — `smsc_definitions` rows that are deployed, active
+   * or degraded — are listed. One that is in service but ABSENT from a
+   * readable engine listing is reported `disconnected` (the same rule as
+   * `observeBind`): a bind that vanished must not read as "nothing wrong".
+   * States use the normalised Ch.22 vocabulary ({@link toBindState});
+   * anything unrecognised is `unknown`, never `bound`.
+   *
+   * When the engine cannot be read the list is empty and `source.status`
+   * says so. Only that status crosses to the key holder: the adapter's detail
+   * text is operator guidance (credential names, admin-port behaviour) and is
+   * replaced by a fixed sentence. Needs `sms.send`, which every sending key
+   * already has: a sender may know whether its own route is up.
+   */
+  @Get('binds')
+  @RequirePermissions(GATEWAY_SCOPES.smsSend)
+  async binds(@Req() request: GatewayRequest): Promise<{
+    observedAt: string;
+    source: { status: 'ok' | 'degraded' | 'unavailable'; detail: string };
+    binds: { engineId: string; name: string; state: BindState; healthy: boolean }[];
+  }> {
+    const [snapshot, owned] = await Promise.all([
+      this.engine.queueSnapshot(),
+      this.database.tenantTransaction(this.tenantId(request), async (client) =>
+        (
+          await client.query<{ engine_id: string; name: string | null }>(
+            `SELECT engine_id, name FROM smsc_definitions
+              WHERE lifecycle_state IN ('deployed','active','degraded')`,
+          )
+        ).rows,
+      ),
+    ]);
+    const source = {
+      status: snapshot.source.status,
+      detail:
+        snapshot.source.status === 'ok'
+          ? 'engine status read'
+          : 'the engine status could not be read; bind states are unknown',
+    };
+    if (snapshot.source.status !== 'ok') return { observedAt: snapshot.observedAt, source, binds: [] };
+    const seen = new Map<string, (typeof snapshot.binds)[number]>();
+    for (const b of snapshot.binds) if (!seen.has(b.engineId)) seen.set(b.engineId, b);
+    return {
+      observedAt: snapshot.observedAt,
+      source,
+      binds: owned.map((row) => {
+        const live = seen.get(row.engine_id);
+        const state: BindState = live ? toBindState(live.status) : 'disconnected';
+        return {
+          engineId: row.engine_id,
+          name: live?.name ?? row.name ?? row.engine_id,
+          state,
+          healthy: isHealthy(state),
+        };
+      }),
+    };
   }
 }

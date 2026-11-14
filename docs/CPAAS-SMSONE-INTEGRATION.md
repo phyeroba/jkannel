@@ -72,7 +72,7 @@ integration.
 
 | Scope | What it unlocks |
 |---|---|
-| `sms.send` | `POST /gateway/messages` |
+| `sms.send` | `POST /gateway/messages`, `GET /gateway/binds` |
 | `sms.read` | `GET /gateway/messages` |
 | `routing.read` | `GET /gateway/routing-decisions` |
 | `audit.read` | **Nothing today.** The scope is defined but no endpoint requires it. It is on the key so that it does not need reissuing when one exists. |
@@ -180,6 +180,33 @@ selector `trace`, and — when a content rule blocked the message —
 > `match_prefix`, so it is blind to wildcard routes. The live send path is a
 > different implementation and routes them correctly. Trust an actual send, or
 > `/gateway/routing-decisions`, over the simulator.
+
+---
+
+## 4b. Are my carrier connections up? (`GET /gateway/binds`, 2026-11-14)
+
+```
+GET /gateway/binds
+```
+
+Read-only. Returns the bind state of the SMSCs **your key's tenant has in service**
+(`smsc_definitions` rows that are deployed, active or degraded). Scoping is per
+tenant, not per customer: every sending key of the tenant sees the same list. An
+in-service SMSC that is missing from the engine's listing is reported
+`disconnected`, so a vanished bind never reads as healthy. States use the
+normalised vocabulary: `bound`, `connecting`, `binding`,
+`unbinding`, `disconnected`, `retrying`, `failed`, `unknown`. Only `bound` is
+`healthy: true`; anything unrecognised is `unknown`, never `bound`. If the engine
+cannot be read, `binds` is empty and `source.status` is `unavailable` or
+`degraded`; `source.detail` is a fixed sentence (operator detail stays in JKANNEL's logs).
+
+```json
+{ "observedAt": "2026-11-14T10:00:00.000Z",
+  "source": { "status": "ok", "detail": "..." },
+  "binds": [ { "engineId": "kololo", "name": "kololo", "state": "bound", "healthy": true } ] }
+```
+
+CPaaS reads it for the "Carrier and delivery health" section of its daily digest.
 
 ---
 

@@ -53,13 +53,13 @@ function makeController(overrides: { send?: jest.Mock; rows?: any[] } = {}) {
   };
   const client = {
     query: jest.fn(async (sql: string) => {
-      if (sql.includes('smsc_definitions')) return { rows: [{ engine_id: 'local-fake' }] };
+      if (sql.includes('smsc_definitions')) return { rows: [{ engine_id: 'local-fake', name: 'Fake' }] };
       return { rows: overrides.rows ?? [] };
     }),
   };
   const database: any = { tenantTransaction: (_t: string, work: any) => work(client) };
   return {
-    controller: new GatewayMessagingController({ send } as never, sqlbox, database),
+    controller: new GatewayMessagingController({ send } as never, sqlbox, database, (overrides as any).engine ?? ({ queueSnapshot: jest.fn() } as never)),
     send,
     sqlbox,
     client,
@@ -223,5 +223,59 @@ describe('GatewayMessagingController — submit', () => {
         contentRuleId: 'not-a-uuid',
       }),
     ).rejects.toBeInstanceOf(BadRequestException);
+  });
+});
+
+describe('GatewayMessagingController — GET /gateway/binds (2026-11-14)', () => {
+  const snapshot = {
+    observedAt: '2026-11-14T10:00:00.000Z',
+    engine: {},
+    source: { status: 'ok', detail: 'status.xml' },
+    binds: [
+      { engineId: 'local-fake', name: 'Fake', status: 'online', queued: 0, failed: 0 },
+      { engineId: 'someone-else', name: 'Not ours', status: 'online', queued: 0, failed: 0 },
+    ],
+  };
+
+  it('requires sms.send', () => {
+    expect(Reflect.getMetadata(PERMISSIONS_KEY, GatewayMessagingController.prototype.binds)).toEqual([GATEWAY_SCOPES.smsSend]);
+  });
+
+  it("returns only the key's own SMSCs, in the normalised vocabulary", async () => {
+    const engine = { queueSnapshot: jest.fn(async () => snapshot) };
+    const { controller } = makeController({ engine } as never);
+    const out = await controller.binds(gatewayRequest([GATEWAY_SCOPES.smsSend]) as never);
+    expect(out.binds).toEqual([{ engineId: 'local-fake', name: 'Fake', state: 'bound', healthy: true }]);
+    expect(out.source.status).toBe('ok');
+  });
+
+  it('an unrecognised or re-connecting state is never reported healthy', async () => {
+    const engine = {
+      queueSnapshot: jest.fn(async () => ({
+        ...snapshot,
+        binds: [{ engineId: 'local-fake', name: 'Fake', status: 're-connecting', queued: 0, failed: 0 }],
+      })),
+    };
+    const { controller } = makeController({ engine } as never);
+    const out = await controller.binds(gatewayRequest([GATEWAY_SCOPES.smsSend]) as never);
+    expect(out.binds[0]).toMatchObject({ state: 'retrying', healthy: false });
+  });
+
+  it('an in-service SMSC missing from a readable engine listing is reported disconnected', async () => {
+    const engine = { queueSnapshot: jest.fn(async () => ({ ...snapshot, binds: [] })) };
+    const { controller } = makeController({ engine } as never);
+    const out = await controller.binds(gatewayRequest([GATEWAY_SCOPES.smsSend]) as never);
+    expect(out.binds).toEqual([{ engineId: 'local-fake', name: 'Fake', state: 'disconnected', healthy: false }]);
+  });
+
+  it('an unreadable engine gives no binds and no operator detail', async () => {
+    const engine = {
+      queueSnapshot: jest.fn(async () => ({ ...snapshot, binds: [], source: { status: 'unavailable', detail: 'check KAMEX_STATUS_PASSWORD on the admin port' } })),
+    };
+    const { controller } = makeController({ engine } as never);
+    const out = await controller.binds(gatewayRequest([GATEWAY_SCOPES.smsSend]) as never);
+    expect(out.binds).toEqual([]);
+    expect(out.source.status).toBe('unavailable');
+    expect(out.source.detail).not.toMatch(/KAMEX|password|admin/i);
   });
 });
