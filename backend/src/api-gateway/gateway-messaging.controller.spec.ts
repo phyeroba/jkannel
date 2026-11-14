@@ -232,7 +232,7 @@ describe('GatewayMessagingController — GET /gateway/binds (2026-11-14)', () =>
     engine: {},
     source: { status: 'ok', detail: 'status.xml' },
     binds: [
-      { engineId: 'local-fake', name: 'Fake', status: 'online', queued: 0, failed: 0 },
+      { engineId: 'local-fake', name: 'SMPP:host:1:systemid:', status: 'online', queued: 0, failed: 0 },
       { engineId: 'someone-else', name: 'Not ours', status: 'online', queued: 0, failed: 0 },
     ],
   };
@@ -246,6 +246,8 @@ describe('GatewayMessagingController — GET /gateway/binds (2026-11-14)', () =>
     const { controller } = makeController({ engine } as never);
     const out = await controller.binds(gatewayRequest([GATEWAY_SCOPES.smsSend]) as never);
     expect(out.binds).toEqual([{ engineId: 'local-fake', name: 'Fake', state: 'bound', healthy: true }]);
+    // The engine label (which carries the SMPP system-id) is never passed on.
+    expect(JSON.stringify(out)).not.toContain('SMPP:');
     expect(out.source.status).toBe('ok');
   });
 

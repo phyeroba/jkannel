@@ -320,7 +320,9 @@ export class GatewayMessagingController {
         const state: BindState = live ? toBindState(live.status) : 'disconnected';
         return {
           engineId: row.engine_id,
-          name: live?.name ?? row.name ?? row.engine_id,
+          // The definition name or engine id, never the engine's own label:
+          // that reads "SMPP:host:port:<system-id>:", the SMPP login.
+          name: row.name ?? row.engine_id,
           state,
           healthy: isHealthy(state),
         };
