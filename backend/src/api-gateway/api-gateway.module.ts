@@ -5,6 +5,8 @@ import { EngineModule } from '../engine/engine.module';
 import { MessagingDepthModule } from '../messaging-depth/messaging-depth.module';
 import { ApiGatewayController } from './api-gateway.controller';
 import { GatewayMessagingController } from './gateway-messaging.controller';
+import { GatewaySenderIdsController } from './gateway-sender-ids.controller';
+import { CustomersDepthModule } from '../customers-depth/customers-depth.module';
 import { ApiKeyAuthGuard } from './api-key-auth.guard';
 import { GatewayAuditInterceptor } from './gateway-audit.interceptor';
 import { GatewayKeyAuthenticator } from './gateway-key-authenticator';
@@ -27,8 +29,8 @@ import { gatewayRedisProvider } from './redis.provider';
  * (routing, blocklist, customer entitlements) rather than spooling directly.
  */
 @Module({
-  imports: [AuthModule, EngineModule, MessagingDepthModule],
-  controllers: [ApiGatewayController, GatewayMessagingController],
+  imports: [AuthModule, EngineModule, MessagingDepthModule, CustomersDepthModule],
+  controllers: [ApiGatewayController, GatewayMessagingController, GatewaySenderIdsController],
   providers: [
     DatabaseService,
     gatewayRedisProvider,

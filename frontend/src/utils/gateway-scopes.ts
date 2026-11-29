@@ -53,6 +53,15 @@ export const GATEWAY_SCOPES: ScopeOption[] = [
     grants: 'Read the gateway audit records produced by this key’s own calls.',
     routes: 'GET /gateway/audit',
   },
+  {
+    value: 'senders.register',
+    label: 'Register sender IDs',
+    grants:
+      'Register a sender ID as approved for this key’s own customer (for a platform such as CPaaS that approves sender IDs itself).',
+    routes: 'PUT /gateway/sender-ids/:senderId',
+    caution:
+      'The holder decides which names this customer may send under. A name an operator has rejected stays rejected. If the customer has no sender IDs yet, the first one registered turns its list from open to closed.',
+  },
 ];
 
 /** True when `scope` is one the gateway actually enforces. */

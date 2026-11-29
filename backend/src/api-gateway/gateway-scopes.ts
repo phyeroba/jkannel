@@ -22,6 +22,9 @@ export const GATEWAY_SCOPES = {
   routingRead: 'routing.read',
   /** Read the caller's own gateway audit trail. */
   auditRead: 'audit.read',
+  /** Register a sender ID as approved for the key's OWN customer (2026-11-28,
+   *  for a platform that runs its own sender approval, e.g. CPaaS). */
+  sendersRegister: 'senders.register',
 } as const;
 
 export type GatewayScope = (typeof GATEWAY_SCOPES)[keyof typeof GATEWAY_SCOPES];
