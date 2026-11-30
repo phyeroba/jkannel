@@ -87,18 +87,20 @@ export class DlrForwardJobHandlers implements OnModuleInit {
             await context.progress(100);
             return outcome;
           }
-          const { claimed, scanned } = outcome;
-          for (const attemptId of claimed)
-            await this.jobs.create(actor, {
-              type: DLR_FORWARD_JOB_TYPE,
-              input: { attemptId },
-              // One dispatch per attempt row, forever: the attempt id is
-              // already unique per receipt, so a replayed sweep cannot
-              // enqueue a second call for the same one.
-              idempotencyKey: `dlr-forward:${attemptId}`,
-            });
+          // 2026-11-30: the sweep forwards the receipts it claimed itself, in
+          // parallel; only a failed forward gets a dispatch job (its retry
+          // path). One job per receipt ran at the worker's 1/s and was why
+          // 5,000 receipts took hours — or, after a burst, never went.
+          const { claimed, scanned, forwarded, retrying, ended } = outcome;
           await context.progress(100);
-          return { claimed: claimed.length, scanned, nextSweepScheduled: outcome.nextSweepScheduled };
+          return {
+            claimed: claimed.length,
+            scanned,
+            forwarded,
+            retrying,
+            ended,
+            nextSweepScheduled: outcome.nextSweepScheduled,
+          };
         },
       });
   }

@@ -1343,6 +1343,55 @@ export class KamexSqlboxRepository implements OnModuleDestroy, OnApplicationBoot
    * correlation an effective inner join: a report whose MT row is no longer in
    * history yields nothing, which is correct — its body cannot be re-sent.
    */
+  /**
+   * Receipt rows that carry a `dlr_url`, OLDEST FIRST, past an exclusive
+   * `sql_id` lower bound — the DLR forwarder's claim scan.
+   *
+   * Why a dedicated query (2026-11-30): the forwarder used `list()`, whose
+   * default order is newest-first, with a 200-row limit. During a 5,000-number
+   * blast new receipts arrived faster than it read them, and once the blast
+   * ended the newest 200 were already claimed — so the ~4,000 older receipts
+   * were never looked at again. Ascending from a watermark cannot skip a row.
+   * The `dlr_url` filter is in SQL so a run of receipts without one cannot
+   * stall the scan.
+   */
+  async listReceiptsWithUrl(options: {
+    afterSqlId: string | number | bigint;
+    fromEpoch: number;
+    limit: number;
+  }): Promise<{ sqlId: string; dlrUrl: string; dlrMask: number | null }[]> {
+    const limit = Math.min(Math.max(Number(options.limit) || 500, 1), 5000);
+    const result = await this.required().query(
+      `SELECT sql_id::text sql_id, dlr_url, dlr_mask::int dlr_mask
+         FROM sent_sms
+        WHERE momt = 'DLR' AND dlr_url IS NOT NULL AND dlr_url <> ''
+          AND sql_id > $1::bigint AND time >= $2
+        ORDER BY sql_id ASC
+        LIMIT $3`,
+      [String(options.afterSqlId ?? 0), options.fromEpoch, limit],
+    );
+    return result.rows.map((row: any) => ({
+      sqlId: String(row.sql_id),
+      dlrUrl: String(row.dlr_url),
+      dlrMask: row.dlr_mask === null || row.dlr_mask === undefined ? null : Number(row.dlr_mask),
+    }));
+  }
+
+  /** `dlr_url` of each given receipt row (by its own `sql_id`), in one query. */
+  async receiptUrls(sqlIds: string[]): Promise<Map<string, string>> {
+    const ids = sqlIds.filter((id) => /^\d+$/.test(id));
+    if (!ids.length) return new Map();
+    const result = await this.required().query(
+      `SELECT sql_id::text sql_id, dlr_url FROM sent_sms
+        WHERE momt = 'DLR' AND sql_id = ANY($1::bigint[])`,
+      [ids],
+    );
+    const urls = new Map<string, string>();
+    for (const row of result.rows as { sql_id: string; dlr_url: string | null }[])
+      if (row.dlr_url) urls.set(String(row.sql_id), row.dlr_url);
+    return urls;
+  }
+
   async findNegativeDeliveryReports(options: {
     /** Exclusive lower bound on the RECEIPT's sql_id (the scanner watermark). */
     afterSqlId?: string | number | bigint;
