@@ -44,7 +44,10 @@ const SWEEP_MAX_PAGES = 5;
 const WATERMARK_MARGIN = 500;
 /** Pending receipts forwarded per sweep, and how many calls are in flight. */
 const FORWARD_BATCH = 2000;
-const FORWARD_CONCURRENCY = 16;
+/** Calls in flight at once. 16 overran CPaaS: receipts of one bulk job all
+ * bump the same counter row, and its 5 s receipt transaction expired (live,
+ * 30 Nov). 4 by default; DLR_FORWARD_CONCURRENCY tunes it (1..32). */
+const FORWARD_CONCURRENCY = Math.min(Math.max(Number(process.env.DLR_FORWARD_CONCURRENCY) || 4, 1), 32);
 /** Retryable failures in a row (no success between) that mean "endpoint down". */
 const DOWN_AFTER_FAILURES = 32;
 
