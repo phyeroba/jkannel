@@ -260,6 +260,101 @@ describe('JobWorker.drainTenant', () => {
     expect(queue.find('stranded')!.status).toBe('succeeded');
   });
 
+  it('requeues a dead process claim after a few missed heartbeats, not the 10-minute timeout', async () => {
+    // 2026-12-03: a backend restart mid-sweep left dlr.forward.poll `running`
+    // under the old process id; receipt forwarding stalled for 10 minutes.
+    const registry = new JobHandlerRegistry();
+    registry.register({ type: 'test.ok', description: 'ok', handler: async () => ({}) });
+    const { queue, worker } = build(registry);
+    queue.seed({
+      id: 'orphan',
+      type: 'test.ok',
+      status: 'running',
+      attempts: 1,
+      max_attempts: 3,
+      claimed_by: 'old-host:1:dead',
+      heartbeat_at: new Date(Date.now() - 120_000).toISOString(),
+    });
+
+    const summary = await worker.drainTenant('1');
+    expect(summary.requeued).toBe(1);
+    expect(queue.find('orphan')!.status).toBe('succeeded');
+  });
+
+  it("leaves this worker's own claim alone inside the claim timeout", async () => {
+    const { queue, jobs, worker } = build();
+    queue.seed({
+      id: 'mine',
+      status: 'running',
+      attempts: 1,
+      max_attempts: 3,
+      claimed_by: worker.workerId,
+      heartbeat_at: new Date(Date.now() - 120_000).toISOString(),
+    });
+    const reaped = await jobs.reapStuck('1', 600_000, {
+      liveWorkerId: worker.workerId,
+      afterMs: 90_000,
+    });
+    expect(reaped).toEqual({ requeued: 0, deadLettered: 0 });
+    expect(queue.find('mine')!.status).toBe('running');
+  });
+
+  it('does not reap a fresh claim from another worker id', async () => {
+    const { queue, jobs } = build();
+    queue.seed({
+      id: 'fresh',
+      status: 'running',
+      attempts: 1,
+      max_attempts: 3,
+      claimed_by: 'other:2:live',
+      heartbeat_at: new Date(Date.now() - 20_000).toISOString(),
+    });
+    const reaped = await jobs.reapStuck('1', 600_000, { liveWorkerId: 'me', afterMs: 90_000 });
+    expect(reaped.requeued).toBe(0);
+    expect(queue.find('fresh')!.status).toBe('running');
+  });
+
+  it('dead-letters an orphan with no attempts left after the short window', async () => {
+    const { queue, jobs } = build();
+    queue.seed({
+      id: 'spent',
+      status: 'running',
+      attempts: 3,
+      max_attempts: 3,
+      claimed_by: 'old-host:1:dead',
+      heartbeat_at: new Date(Date.now() - 120_000).toISOString(),
+    });
+    const reaped = await jobs.reapStuck('1', 600_000, { liveWorkerId: 'me', afterMs: 90_000 });
+    expect(reaped).toEqual({ requeued: 0, deadLettered: 1 });
+    expect(queue.find('spent')!.status).toBe('dead_letter');
+  });
+
+  it('a superseded worker cannot complete, fail or heartbeat the new claim', async () => {
+    const { queue, jobs } = build();
+    queue.seed({
+      id: 'moved',
+      status: 'running',
+      attempts: 2,
+      max_attempts: 3,
+      claimed_by: 'new-worker',
+      progress: 5,
+      heartbeat_at: new Date().toISOString(),
+    });
+    await expect(jobs.completeJob('1', 'moved', {}, 'old-worker')).resolves.toBeUndefined();
+    const failed = await jobs.failAttempt(
+      '1',
+      { id: 'moved', attempts: 2, max_attempts: 3, claimed_by: 'old-worker' },
+      'late failure',
+    );
+    expect(failed.row).toBeUndefined();
+    await jobs.reportProgress('1', 'moved', 90, 'old-worker');
+    const row = queue.find('moved')!;
+    expect(row.status).toBe('running');
+    expect(row.progress).toBe(5);
+    // The owner still can.
+    await expect(jobs.completeJob('1', 'moved', {}, 'new-worker')).resolves.toBeDefined();
+  });
+
   it('dead-letters a stranded job that has no attempts left', async () => {
     const { queue, worker } = build();
     queue.seed({

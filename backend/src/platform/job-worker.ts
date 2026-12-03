@@ -12,9 +12,12 @@ import { JobRow, JobsService } from './jobs.service';
  * `pg_try_advisory_lock` means only one replica drains the queue per cycle,
  * matching backup-dr.scheduler.ts and report-schedule.service.ts.
  *
- * Note the belt-and-braces: even without this lock the claim itself is safe
- * (`FOR UPDATE SKIP LOCKED`); the lock only stops N replicas from all paying
- * for a full tenant sweep at the same instant.
+ * The claim itself is safe without this lock (`FOR UPDATE SKIP LOCKED`), but
+ * since 2026-12-03 the lock is also load-bearing: only its holder runs jobs, so
+ * the orphan reaper (JobsService.reapStuck) treats a `running` row claimed by
+ * another worker id as left behind by a dead process after a few missed
+ * heartbeats. Every write a worker makes to its job is guarded by its own
+ * `claimed_by`, so a superseded worker cannot touch the new claim.
  */
 const ADVISORY_LOCK_KEY = 7_244_131;
 
@@ -161,7 +164,20 @@ export class JobWorker implements OnModuleInit, OnModuleDestroy {
   async drainTenant(tenantId: string): Promise<JobCycleSummary> {
     const summary: JobCycleSummary = { ...EMPTY_SUMMARY, tenants: 1 };
     const staleAfterMs = Number(process.env.JOB_CLAIM_TIMEOUT_MS ?? 600_000);
-    const reaped = await this.jobs.reapStuck(tenantId, staleAfterMs).catch(() => null);
+    // Another worker id's claim is an orphan after 3 missed heartbeats (90 s
+    // by default): only the advisory-lock holder runs jobs. See reapStuck.
+    const heartbeatMs = Number(process.env.JOB_HEARTBEAT_MS ?? 30_000);
+    const configured = Number(process.env.JOB_ORPHAN_AFTER_MS);
+    // '' -> 0 and junk -> NaN would reap live work at once or stop all reaping.
+    const orphanAfterMs = Math.min(
+      staleAfterMs,
+      Number.isFinite(configured) && configured >= 10_000
+        ? configured
+        : Math.max(60_000, 3 * (Number.isFinite(heartbeatMs) ? heartbeatMs : 30_000)),
+    );
+    const reaped = await this.jobs
+      .reapStuck(tenantId, staleAfterMs, { liveWorkerId: this.workerId, afterMs: orphanAfterMs })
+      .catch(() => null);
     if (reaped) {
       summary.requeued += reaped.requeued;
       summary.deadLettered += reaped.deadLettered;
@@ -200,7 +216,7 @@ export class JobWorker implements OnModuleInit, OnModuleDestroy {
 
     const heartbeat = setInterval(
       () => {
-        void this.jobs.reportProgress(tenantId, job.id, job.progress ?? 0);
+        void this.jobs.reportProgress(tenantId, job.id, job.progress ?? 0, job.claimed_by);
       },
       Number(process.env.JOB_HEARTBEAT_MS ?? 30_000),
     );
@@ -214,10 +230,11 @@ export class JobWorker implements OnModuleInit, OnModuleDestroy {
         input: normaliseInput(job.input),
         attempt: job.attempts,
         maxAttempts: job.max_attempts,
-        progress: (percent: number) => this.jobs.reportProgress(tenantId, job.id, percent),
+        progress: (percent: number) =>
+          this.jobs.reportProgress(tenantId, job.id, percent, job.claimed_by),
       };
       const result = await registration.handler(context);
-      const completed = await this.jobs.completeJob(tenantId, job.id, result);
+      const completed = await this.jobs.completeJob(tenantId, job.id, result, job.claimed_by);
       if (!completed) {
         // The row left `running` under us (cancelled). Report that honestly
         // rather than counting a success we did not record.

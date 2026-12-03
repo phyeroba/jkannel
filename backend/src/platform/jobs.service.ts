@@ -306,14 +306,27 @@ export class JobsService {
     ).rows[0];
   }
 
-  /** Records progress on a running job; never throws (best effort). */
-  async reportProgress(tenantId: string, id: string, percent: number): Promise<void> {
+  /**
+   * Records progress on a running job; never throws (best effort).
+   *
+   * `claimedBy` (2026-12-03), here and on completeJob / failAttempt: when set,
+   * the write only lands while the row is still THIS worker's claim. Once the
+   * orphan reaper has handed a row to another worker, a superseded worker must
+   * neither refresh the new claim's heartbeat nor complete or requeue it.
+   */
+  async reportProgress(
+    tenantId: string,
+    id: string,
+    percent: number,
+    claimedBy: string | null = null,
+  ): Promise<void> {
     const bounded = Math.max(0, Math.min(100, Math.round(percent)));
     await this.database
       .tenantTransaction(tenantId, (client) =>
         client.query(
-          "UPDATE api_jobs SET progress=$2,heartbeat_at=now(),updated_at=now() WHERE id=$1 AND status='running'",
-          [id, bounded],
+          "UPDATE api_jobs SET progress=$2,heartbeat_at=now(),updated_at=now() WHERE id=$1 AND status='running'" +
+            ' AND ($3::text IS NULL OR claimed_by=$3::text)',
+          [id, bounded, claimedBy],
         ),
       )
       .catch(() => undefined);
@@ -324,15 +337,21 @@ export class JobsService {
    * `running` (for example the operator cancelled it mid-flight) — the caller
    * must not treat that as a completed job.
    */
-  async completeJob(tenantId: string, id: string, result: unknown): Promise<JobRow | undefined> {
+  async completeJob(
+    tenantId: string,
+    id: string,
+    result: unknown,
+    claimedBy: string | null = null,
+  ): Promise<JobRow | undefined> {
     return this.database.tenantTransaction(tenantId, async (client) => {
       return (
         await client.query<JobRow>(
           `UPDATE api_jobs
               SET status='succeeded',progress=100,result=$2,error=NULL,
                   completed_at=now(),updated_at=now(),claimed_by=NULL,heartbeat_at=NULL
-            WHERE id=$1 AND status='running' RETURNING ${JOB_COLUMNS}`,
-          [id, JSON.stringify(result ?? {})],
+            WHERE id=$1 AND status='running' AND ($3::text IS NULL OR claimed_by=$3::text)
+            RETURNING ${JOB_COLUMNS}`,
+          [id, JSON.stringify(result ?? {}), claimedBy],
         )
       ).rows[0];
     });
@@ -346,11 +365,12 @@ export class JobsService {
    */
   async failAttempt(
     tenantId: string,
-    job: Pick<JobRow, 'id' | 'attempts' | 'max_attempts'>,
+    job: Pick<JobRow, 'id' | 'attempts' | 'max_attempts'> & { claimed_by?: string | null },
     message: string,
     options: { permanent?: boolean } = {},
   ): Promise<{ outcome: 'retry' | 'dead_letter'; retryInMs: number; row?: JobRow }> {
     const text = message.slice(0, 4000);
+    const claimedBy = job.claimed_by ?? null;
     const exhausted = options.permanent === true || job.attempts >= job.max_attempts;
     if (exhausted) {
       const row = await this.database.tenantTransaction(
@@ -361,8 +381,9 @@ export class JobsService {
               `UPDATE api_jobs
                 SET status='dead_letter',error=$2,last_error=$2,dead_lettered_at=now(),
                     completed_at=now(),updated_at=now(),claimed_by=NULL,heartbeat_at=NULL
-              WHERE id=$1 AND status='running' RETURNING ${JOB_COLUMNS}`,
-              [job.id, text],
+              WHERE id=$1 AND status='running' AND ($3::text IS NULL OR claimed_by=$3::text)
+              RETURNING ${JOB_COLUMNS}`,
+              [job.id, text, claimedBy],
             )
           ).rows[0],
       );
@@ -378,8 +399,9 @@ export class JobsService {
               SET status='queued',last_error=$2,
                   next_attempt_at=now() + make_interval(secs => $3::double precision),
                   claimed_at=NULL,claimed_by=NULL,heartbeat_at=NULL,updated_at=now()
-            WHERE id=$1 AND status='running' RETURNING ${JOB_COLUMNS}`,
-            [job.id, text, retryInMs / 1000],
+            WHERE id=$1 AND status='running' AND ($4::text IS NULL OR claimed_by=$4::text)
+            RETURNING ${JOB_COLUMNS}`,
+            [job.id, text, retryInMs / 1000, claimedBy],
           )
         ).rows[0],
     );
@@ -391,12 +413,30 @@ export class JobsService {
    * than `staleAfterMs` is requeued (or dead-lettered if it has no attempts
    * left). Without this a crash would pin a job in `running` forever, which is
    * the same silent stall in a different costume.
+   *
+   * `orphan` (2026-12-03): a shorter window for rows claimed by a DIFFERENT
+   * worker id. Only the job worker claims, and only while it holds the cycle
+   * advisory lock, so when the lock holder reaps, a `running` row stamped with
+   * another worker id belongs to a process that has gone (a backend restart).
+   * Before this, a restart mid-sweep left `dlr.forward.poll` running for the
+   * full claim timeout (10 min) and its successor check treated the dead row as
+   * in flight, so receipt forwarding stalled for 10 minutes. The window is a
+   * few missed heartbeats, not zero, to cover a lost lock session while the old
+   * worker is still alive.
    */
   async reapStuck(
     tenantId: string,
     staleAfterMs: number,
+    orphan?: { liveWorkerId: string; afterMs: number },
   ): Promise<{ requeued: number; deadLettered: number }> {
     const seconds = Math.max(1, Math.round(staleAfterMs / 1000));
+    const orphanSeconds = orphan ? Math.max(1, Math.round(orphan.afterMs / 1000)) : seconds;
+    const liveWorkerId = orphan?.liveWorkerId ?? null;
+    const expired =
+      `heartbeat_at IS NOT NULL AND (heartbeat_at < now() - make_interval(secs => $1::double precision)` +
+      ` OR ($2::text IS NOT NULL AND claimed_by IS DISTINCT FROM $2::text` +
+      ` AND heartbeat_at < now() - make_interval(secs => $3::double precision)))`;
+    const params = [seconds, liveWorkerId, orphanSeconds];
     return this.database.tenantTransaction(tenantId, async (client) => {
       const dead = await client.query(
         `UPDATE api_jobs
@@ -406,11 +446,10 @@ export class JobsService {
                 dead_lettered_at=now(),completed_at=now(),updated_at=now(),
                 claimed_by=NULL,heartbeat_at=NULL
           WHERE status='running'
-            AND heartbeat_at IS NOT NULL
-            AND heartbeat_at < now() - make_interval(secs => $1::double precision)
+            AND ${expired}
             AND attempts >= max_attempts
           RETURNING id`,
-        [seconds],
+        params,
       );
       const requeued = await client.query(
         `UPDATE api_jobs
@@ -419,11 +458,10 @@ export class JobsService {
                 next_attempt_at=now(),claimed_at=NULL,claimed_by=NULL,heartbeat_at=NULL,
                 updated_at=now()
           WHERE status='running'
-            AND heartbeat_at IS NOT NULL
-            AND heartbeat_at < now() - make_interval(secs => $1::double precision)
+            AND ${expired}
             AND attempts < max_attempts
           RETURNING id`,
-        [seconds],
+        params,
       );
       return { requeued: requeued.rows.length, deadLettered: dead.rows.length };
     });

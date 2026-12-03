@@ -114,9 +114,11 @@ export class FakeJobQueue {
     }
 
     // ---- success ------------------------------------------------------------
+    // `owns`: the claimed_by guard on completion / failure / heartbeat.
+    const owns = (row: JobRow, guard: unknown) => guard == null || row.claimed_by === String(guard);
     if (sql.includes("status='succeeded'")) {
       const row = this.find(String(params[0]));
-      if (!row || row.status !== 'running') return { rows: [] };
+      if (!row || row.status !== 'running' || !owns(row, params[2])) return { rows: [] };
       row.status = 'succeeded';
       row.progress = 100;
       row.result = JSON.parse(String(params[1]));
@@ -129,7 +131,7 @@ export class FakeJobQueue {
     // ---- dead letter --------------------------------------------------------
     if (sql.includes("status='dead_letter'") && sql.includes('WHERE id=$1')) {
       const row = this.find(String(params[0]));
-      if (!row || row.status !== 'running') return { rows: [] };
+      if (!row || row.status !== 'running' || !owns(row, params[2])) return { rows: [] };
       row.status = 'dead_letter';
       row.error = String(params[1]);
       row.last_error = String(params[1]);
@@ -142,7 +144,7 @@ export class FakeJobQueue {
     // ---- retry with backoff --------------------------------------------------
     if (sql.includes("status='queued',last_error=$2")) {
       const row = this.find(String(params[0]));
-      if (!row || row.status !== 'running') return { rows: [] };
+      if (!row || row.status !== 'running' || !owns(row, params[3])) return { rows: [] };
       row.status = 'queued';
       row.last_error = String(params[1]);
       row.next_attempt_at = new Date(Date.now() + Number(params[2]) * 1000).toISOString();
@@ -165,7 +167,7 @@ export class FakeJobQueue {
     // ---- progress / heartbeat -------------------------------------------------
     if (sql.includes('SET progress=$2')) {
       const row = this.find(String(params[0]));
-      if (row && row.status === 'running') {
+      if (row && row.status === 'running' && owns(row, params[2])) {
         row.progress = Number(params[1]);
         row.heartbeat_at = new Date().toISOString();
       }
@@ -175,12 +177,14 @@ export class FakeJobQueue {
     // ---- reap stuck claims ------------------------------------------------------
     if (sql.includes('heartbeat_at <')) {
       const cutoff = Date.now() - Number(params[0]) * 1000;
-      const stale = this.rows.filter(
-        (row) =>
-          row.status === 'running' &&
-          row.heartbeat_at !== null &&
-          new Date(row.heartbeat_at).getTime() < cutoff,
-      );
+      const liveWorkerId = params[1] == null ? null : String(params[1]);
+      const orphanCutoff = Date.now() - Number(params[2] ?? params[0]) * 1000;
+      const stale = this.rows.filter((row) => {
+        if (row.status !== 'running' || row.heartbeat_at === null) return false;
+        const beat = new Date(row.heartbeat_at).getTime();
+        if (beat < cutoff) return true;
+        return liveWorkerId !== null && row.claimed_by !== liveWorkerId && beat < orphanCutoff;
+      });
       const exhausted = sql.includes('attempts >= max_attempts');
       const affected = stale.filter((row) =>
         exhausted ? row.attempts >= row.max_attempts : row.attempts < row.max_attempts,
